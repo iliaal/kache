@@ -214,6 +214,9 @@ struct Observation {
     /// A cheap edit signal for a private compile, never an artifact key.
     #[serde(default)]
     primary_source: Option<String>,
+    /// The other root of a repeated edit/revert pair. Never an artifact key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    alternate_root: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -352,6 +355,7 @@ impl AdaptiveUnit {
             return None;
         }
         observation.primary_source = Some(current);
+        observation.alternate_root = None;
         let now = now_secs();
         observation.at_secs = now;
         if !ensure_real_directory(&self.rustc_dir)
@@ -495,6 +499,11 @@ impl AdaptiveUnit {
             }
         };
         if previous.phase != Phase::Learning {
+            return None;
+        }
+        if let Some(alternate) = previous.observation.as_ref()?.alternate_root.as_deref()
+            && self.primary_source_fingerprint().as_deref() == Some(alternate)
+        {
             return None;
         }
 
@@ -713,11 +722,17 @@ impl AdaptiveUnit {
         if !qualifying_pair(prior_observation, &fingerprint) {
             return None;
         }
+        let observation = self.observation(&fingerprint, now);
+        // Let the normal miss path rederive the key and store the repeated edit.
+        if prior_observation.alternate_root.is_some()
+            && prior_observation.alternate_root == observation.primary_source
+        {
+            return None;
+        }
         if !ensure_real_directory(&self.rustc_dir) {
             return None;
         }
 
-        let observation = self.observation(&fingerprint, now);
         let busy = DiskState {
             schema: STATE_SCHEMA,
             unit_key: self.unit_key.clone(),
@@ -750,6 +765,25 @@ impl AdaptiveUnit {
         })
     }
 
+    fn alternate_root(&self, current: &str) -> Option<String> {
+        let LoadedState::Valid(previous) = self.load_state() else {
+            return None;
+        };
+        let previous = *previous;
+        if previous.in_flight {
+            return None;
+        }
+        let observation = previous.observation?;
+        let last = observation.primary_source?;
+        let reverted = previous.cached_primary.as_deref() == Some(current) && last != current;
+        match previous.phase {
+            Phase::Active if reverted => Some(last),
+            Phase::Learning if last == current => observation.alternate_root,
+            Phase::Learning if observation.alternate_root.as_deref() == Some(current) => Some(last),
+            _ => None,
+        }
+    }
+
     fn observe_build_at(
         &self,
         cache_key: &str,
@@ -763,13 +797,17 @@ impl AdaptiveUnit {
             return false;
         };
 
+        let mut observation = self.observation(&fingerprint, now);
+        observation.alternate_root = observation
+            .primary_source
+            .as_deref()
+            .and_then(|root| self.alternate_root(root));
         // A normal compile did not consume this private state. Clear it so a
         // future seed never starts from state associated with rejected stable
         // fields, a failed process, or corrupt metadata.
         if !reset_locked(self) {
             return false;
         }
-        let observation = self.observation(&fingerprint, now);
         let learning = DiskState {
             schema: STATE_SCHEMA,
             unit_key: self.unit_key.clone(),
@@ -1180,6 +1218,7 @@ impl KeyFingerprint {
             sources_externs: self.sources_externs.clone(),
             at_secs,
             primary_source: None,
+            alternate_root: None,
         }
     }
 }
@@ -1255,6 +1294,10 @@ fn valid_state(state: &DiskState, unit_key: &str) -> bool {
             || !valid_hex_digest(&observation.sources_externs)
             || observation
                 .primary_source
+                .as_deref()
+                .is_some_and(|hash| !valid_hex_digest(hash))
+            || observation
+                .alternate_root
                 .as_deref()
                 .is_some_and(|hash| !valid_hex_digest(hash)))
     {
@@ -2898,6 +2941,36 @@ mod tests {
     }
 
     #[test]
+    fn a_repeated_root_prefers_a_donor_but_skips_a_cold_seed() {
+        let (_temp, checkout, unit) = fixture_with_sources();
+        let root = checkout.join("src/lib.rs");
+        teach(&unit, 100);
+        fs::write(&root, "mod a {}").unwrap();
+        let seed = unit.try_source_changed_seed().unwrap();
+        fs::write(unit.rustc_dir.join("graph"), b"graph").unwrap();
+        assert!(seed.finish(CompileOutcome::Success));
+
+        fs::write(&root, "mod a;").unwrap();
+        teach(&unit, 101);
+        fs::write(&root, "mod a {}").unwrap();
+        let donor = unit.try_source_changed_seed().unwrap();
+        donor.finish(CompileOutcome::CompileError);
+        assert!(unit.try_deferred_seed().is_none());
+        teach(&unit, 102);
+        fs::write(&root, "mod a;").unwrap();
+        assert!(unit.try_deferred_seed().is_none());
+
+        fs::write(&root, "mod b;").unwrap();
+        let deferred = unit.try_deferred_seed().unwrap();
+        deferred.finish(CompileOutcome::CompileError);
+        let seed = unit.try_source_changed_seed().unwrap();
+        fs::write(unit.rustc_dir.join("graph"), b"graph").unwrap();
+        assert!(seed.finish(CompileOutcome::Success));
+        let active = read_state(&unit).observation.unwrap();
+        assert_eq!(active.alternate_root, None);
+    }
+
+    #[test]
     fn incomplete_dep_info_needs_a_transition_back_to_the_cached_root() {
         let (_temp, checkout, unit) = fixture_with_sources();
         teach(&unit, 100);
@@ -3340,6 +3413,7 @@ mod tests {
             sources_externs: cache_key("dynamic"),
             at_secs: 100,
             primary_source: None,
+            alternate_root: None,
         };
         let mut state = DiskState {
             schema: STATE_SCHEMA,
@@ -3729,7 +3803,13 @@ mod tests {
         teach(&unit, 10);
         let state = read_state(&unit);
 
-        for field in ["cache", "stable", "dynamic", "primary_source"] {
+        for field in [
+            "cache",
+            "stable",
+            "dynamic",
+            "primary_source",
+            "alternate_root",
+        ] {
             let mut invalid = state.clone();
             let observation = invalid.observation.as_mut().unwrap();
             match field {
@@ -3737,6 +3817,7 @@ mod tests {
                 "stable" => observation.stable = "not-a-digest".into(),
                 "dynamic" => observation.sources_externs = "not-a-digest".into(),
                 "primary_source" => observation.primary_source = Some("not-a-digest".into()),
+                "alternate_root" => observation.alternate_root = Some("not-a-digest".into()),
                 _ => unreachable!(),
             }
             assert!(!valid_state(&invalid, &unit.unit_key), "accepted {field}");

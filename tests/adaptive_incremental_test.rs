@@ -347,6 +347,42 @@ fn wait_with_timeout(mut child: Child, timeout: Duration) -> Result<Output, Stri
 }
 
 #[test]
+fn a_repeated_edit_after_a_revert_is_cached_by_a_normal_compile() {
+    let project = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let _daemon = common::DaemonGuard::new(kache_binary(), cache.path());
+    let target = project.path().join("target");
+    let fallback = create_fixture(project.path());
+    let mut tick = future_mtime();
+    let mut build = |answer| {
+        tick += 1;
+        build_variant(
+            project.path(),
+            cache.path(),
+            &target,
+            &fallback,
+            tick,
+            answer,
+        )
+    };
+
+    assert_eq!(build(1)["result"], "miss");
+    assert_passthrough(&build(2), "adaptive seed");
+    assert_eq!(build(1)["result"], "local_hit");
+    assert_eq!(build(1)["result"], "local_hit");
+    let repeated = build(2);
+    assert_eq!(repeated["result"], "miss", "{repeated:#}");
+    assert_eq!(repeated["compiler_runs"], 1);
+    fs::remove_dir_all(target.join("debug/incremental.kache-auto")).unwrap();
+    for answer in [1, 2, 1, 2] {
+        let hit = build(answer);
+        assert_eq!(hit["result"], "local_hit", "{hit:#}");
+        assert_eq!(hit["compiler_runs"], 0);
+    }
+    assert_passthrough(&build(3), "adaptive seed");
+}
+
+#[test]
 fn source_churn_adapts_then_returns_to_exact_cache_hits() {
     let project = tempfile::tempdir().unwrap();
     let cache = tempfile::tempdir().unwrap();
