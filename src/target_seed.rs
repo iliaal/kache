@@ -559,6 +559,41 @@ fn artifacts_stored(
     true
 }
 
+/// One worker copying from one donor. A new donor gets a fresh probe.
+struct CopyBatch<'a> {
+    #[cfg_attr(not(unix), allow(dead_code))]
+    cache_dir: &'a Path,
+    unsupported: std::cell::Cell<bool>,
+}
+
+impl<'a> CopyBatch<'a> {
+    fn new(cache_dir: &'a Path) -> Self {
+        Self {
+            cache_dir,
+            unsupported: std::cell::Cell::new(false),
+        }
+    }
+
+    fn reflink(&self, attempt: impl FnOnce() -> anyhow::Result<()>) -> bool {
+        if self.unsupported.get() {
+            return false;
+        }
+        match attempt() {
+            Ok(()) => true,
+            Err(error) => {
+                if cfg!(target_os = "linux")
+                    && error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|e| e.kind() == std::io::ErrorKind::Unsupported)
+                {
+                    self.unsupported.set(true);
+                }
+                false
+            }
+        }
+    }
+}
+
 /// Copy one unit from the donor profile `from` to `to`. The unit's marker
 /// goes last, by rename. `deps` is [`deps_by_hash`] of the donor's `deps/`
 /// for the shared layout.
@@ -568,7 +603,7 @@ fn copy_unit(
     layout: Layout,
     unit: &Unit,
     deps: &HashMap<String, Vec<PathBuf>>,
-    cache_dir: &Path,
+    batch: &CopyBatch<'_>,
     deadline: Instant,
 ) -> std::io::Result<()> {
     let relocation = relocation::Relocation::for_unit(from, to, layout, unit, deadline)?;
@@ -588,7 +623,7 @@ fn copy_unit(
             place_tree(
                 &from.join("build").join(&unit.package).join(&unit.hash),
                 &package.join(&unit.hash),
-                cache_dir,
+                batch,
                 deadline,
                 Some(&relocation),
             )
@@ -603,7 +638,7 @@ fn copy_unit(
                     place_tree(
                         file,
                         &to_deps.join(&name),
-                        cache_dir,
+                        batch,
                         deadline,
                         Some(&relocation),
                     )?;
@@ -615,7 +650,7 @@ fn copy_unit(
                 place_tree(
                     &build,
                     &to.join("build").join(&named),
-                    cache_dir,
+                    batch,
                     deadline,
                     Some(&relocation),
                 )?;
@@ -624,7 +659,7 @@ fn copy_unit(
             place_tree(
                 &from.join(".fingerprint").join(&named),
                 &to.join(".fingerprint").join(&named),
-                cache_dir,
+                batch,
                 deadline,
                 Some(&relocation),
             )
@@ -636,7 +671,7 @@ fn copy_unit(
 fn place_tree(
     from: &Path,
     to: &Path,
-    cache_dir: &Path,
+    batch: &CopyBatch<'_>,
     deadline: Instant,
     relocation: Option<&relocation::Relocation>,
 ) -> std::io::Result<()> {
@@ -644,7 +679,7 @@ fn place_tree(
     let tree = Placing {
         from,
         to,
-        cache_dir,
+        batch,
         relocation,
     };
     // Held past the rename, so a sweep keeps each run the tree links to until
@@ -666,7 +701,7 @@ fn place_tree(
 struct Placing<'a> {
     from: &'a Path,
     to: &'a Path,
-    cache_dir: &'a Path,
+    batch: &'a CopyBatch<'a>,
     relocation: Option<&'a relocation::Relocation>,
 }
 
@@ -705,9 +740,13 @@ fn copy_tree(
             return std::os::unix::fs::symlink(target, to);
         }
         let cargo_out_dir = tree.to.join(below);
-        if let Some(run) =
-            crate::build_script::link_sealed_out_dir(tree.cache_dir, &target, &cargo_out_dir, to)
-                .map_err(std::io::Error::other)?
+        if let Some(run) = crate::build_script::link_sealed_out_dir(
+            tree.batch.cache_dir,
+            &target,
+            &cargo_out_dir,
+            to,
+        )
+        .map_err(std::io::Error::other)?
         {
             runs.push(run);
             return Ok(());
@@ -725,7 +764,14 @@ fn copy_tree(
         .transpose()?
         .flatten();
     let archive = tree.relocation.is_some_and(|r| r.compiler_archive(from));
-    copy_file(from, to, &metadata, contents.as_deref(), archive)
+    copy_file(
+        from,
+        to,
+        &metadata,
+        contents.as_deref(),
+        archive,
+        tree.batch,
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -773,10 +819,11 @@ fn copy_file(
     metadata: &std::fs::Metadata,
     contents: Option<&[u8]>,
     _compiler_archive: bool,
+    batch: &CopyBatch<'_>,
 ) -> std::io::Result<()> {
     if let Some(contents) = contents {
         std::fs::write(to, contents)?;
-    } else if kache_store::link::try_reflink(from, to).is_err() {
+    } else if !batch.reflink(|| kache_store::link::try_reflink(from, to)) {
         #[cfg(target_os = "linux")]
         if _compiler_archive && link_private_archive(from, to, metadata)? {
             // Seeding preserves the donor's mtime. Never stamp a shared inode.
@@ -871,6 +918,7 @@ pub(crate) fn seed(
                 let (units, next, copied, from, to, deps) =
                     (&units, &next, &copied, &from, &to, &deps);
                 scope.spawn(move || {
+                    let batch = CopyBatch::new(cache_dir);
                     let _cancellation =
                         crate::invocation::process::CancellationScope::borrow(cancellation);
                     while let Some(unit) = units.get(next.fetch_add(1, Ordering::Relaxed)) {
@@ -886,7 +934,7 @@ pub(crate) fn seed(
                         {
                             continue;
                         }
-                        match copy_unit(from, to, layout, unit, deps, cache_dir, deadline) {
+                        match copy_unit(from, to, layout, unit, deps, &batch, deadline) {
                             Ok(()) => {
                                 copied.fetch_add(1, Ordering::Relaxed);
                             }
@@ -3260,7 +3308,7 @@ source = "git+https://example.com/gitdep#abc"
         write(&from.join("out/include/rdkafka.h"), "h");
         std::os::unix::fs::symlink("../include", from.join("out/src/include")).unwrap();
         let to = dir.path().join("copy");
-        place_tree(&from, &to, no_runs().path(), later(), None).unwrap();
+        place_tree(&from, &to, &CopyBatch::new(no_runs().path()), later(), None).unwrap();
         let link = to.join("out/src/librdkafka.so");
         assert_eq!(
             std::fs::read_link(&link).unwrap(),
@@ -3277,7 +3325,7 @@ source = "git+https://example.com/gitdep#abc"
             place_tree(
                 &from,
                 &dir.path().join("escaped"),
-                no_runs().path(),
+                &CopyBatch::new(no_runs().path()),
                 later(),
                 None
             )
@@ -3291,7 +3339,7 @@ source = "git+https://example.com/gitdep#abc"
             place_tree(
                 &linked_unit,
                 &dir.path().join("whole"),
-                no_runs().path(),
+                &CopyBatch::new(no_runs().path()),
                 later(),
                 None
             )
@@ -3427,10 +3475,17 @@ source = "git+https://example.com/gitdep#abc"
         let from = dir.path().join("unit");
         write(&from.join("a/file"), "x");
         let to = dir.path().join("copy");
-        let error = place_tree(&from, &to, no_runs().path(), Instant::now(), None).unwrap_err();
+        let error = place_tree(
+            &from,
+            &to,
+            &CopyBatch::new(no_runs().path()),
+            Instant::now(),
+            None,
+        )
+        .unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
         assert_eq!(entries(dir.path()), vec![from.clone()]);
-        place_tree(&from, &to, no_runs().path(), later(), None).unwrap();
+        place_tree(&from, &to, &CopyBatch::new(no_runs().path()), later(), None).unwrap();
         assert_eq!(std::fs::read_to_string(to.join("a/file")).unwrap(), "x");
     }
 
@@ -3464,6 +3519,21 @@ source = "git+https://example.com/gitdep#abc"
         assert!(!new.target_dir.join("CACHEDIR.TAG").exists());
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_unsupported_reflinks_suppress_later_attempts_in_the_batch() {
+        let dir = no_runs();
+        let batch = CopyBatch::new(dir.path());
+        assert!(
+            !batch
+                .reflink(|| Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into()))
+        );
+        assert!(batch.reflink(|| Ok(())));
+        assert!(!batch.reflink(|| Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP).into())));
+        assert!(!batch.reflink(|| panic!("unsupported reflink retried")));
+        assert!(CopyBatch::new(dir.path()).reflink(|| Ok(())));
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_copied_file_takes_the_given_permissions() {
@@ -3476,8 +3546,15 @@ source = "git+https://example.com/gitdep#abc"
         write(&recorded, "");
         std::fs::set_permissions(&recorded, std::fs::Permissions::from_mode(0o751)).unwrap();
         let to = dir.path().join("copy");
-        let metadata = std::fs::metadata(&recorded).unwrap();
-        copy_file(&from, &to, &metadata, None, false).unwrap();
+        copy_file(
+            &from,
+            &to,
+            &std::fs::metadata(&recorded).unwrap(),
+            None,
+            false,
+            &CopyBatch::new(dir.path()),
+        )
+        .unwrap();
         let mode = std::fs::metadata(&to).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o751);
         assert_eq!(std::fs::read_to_string(&to).unwrap(), "binary");
@@ -3495,8 +3572,15 @@ source = "git+https://example.com/gitdep#abc"
         permissions.set_readonly(true);
         std::fs::set_permissions(&recorded, permissions).unwrap();
         let to = dir.path().join("copy");
-        let metadata = std::fs::metadata(&recorded).unwrap();
-        copy_file(&from, &to, &metadata, None, false).unwrap();
+        copy_file(
+            &from,
+            &to,
+            &std::fs::metadata(&recorded).unwrap(),
+            None,
+            false,
+            &CopyBatch::new(dir.path()),
+        )
+        .unwrap();
         assert!(std::fs::metadata(&to).unwrap().permissions().readonly());
         assert_eq!(std::fs::read_to_string(&to).unwrap(), "binary");
     }
